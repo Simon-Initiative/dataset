@@ -7,7 +7,7 @@ import math
 import os
 import argparse
 
-from dataset.keys import list_keys_from_inventory
+from dataset.keys import discover_keys
 from dataset.utils import parallel_map, prune_fields
 from dataset.manifest import build_html_manifest, build_json_manifest
 from dataset.event_registry import get_event_config
@@ -28,11 +28,10 @@ def generate_datashop(context):
     chunk_size = context["chunk_size"]
     section_ids = context["section_ids"]
 
-    # Retrieve matching keys from S3 inventory
-    debug_log(context, "Listing keys from inventory")
-    keys = list_keys_from_inventory(section_ids, "attempt_evaluated", source_bucket, inventory_bucket)
+    # Discover matching keys.
+    keys = discover_keys(section_ids, "attempt_evaluated", source_bucket, inventory_bucket)
     
-    debug_log(context, f"Found {len(keys)} keys from inventory")
+    debug_log(context, f"Found {len(keys)} keys")
     number_of_chunks = calculate_number_of_chunks(len(keys), chunk_size)
     debug_log(context, f"Calculated number of chunks: {number_of_chunks}")
 
@@ -81,7 +80,7 @@ def generate_datashop(context):
         results = process_part_attempts(partitioned_part_attempts[key], context)
         all_results.extend(results)
 
-    tutor_keys = list_keys_from_inventory(section_ids, "tutor_message", source_bucket, inventory_bucket)
+    tutor_keys = discover_keys(section_ids, "tutor_message", source_bucket, inventory_bucket)
     tutor_number_of_chunks = calculate_number_of_chunks(len(tutor_keys), chunk_size)
 
     all_tutor_messages = []
@@ -163,13 +162,12 @@ def generate_dataset(section_ids, action, context):
     debug_log(context, "Retrieving lookup data")
     context["lookup"] = retrieve_lookup(s3_client, context)
 
-    # Retrieve matching keys from S3 inventory
-    debug_log(context, "Listing keys from inventory")
-    keys = list_keys_from_inventory(section_ids, action, source_bucket, inventory_bucket)
+    # Discover matching keys.
+    keys = discover_keys(section_ids, action, source_bucket, inventory_bucket)
     number_of_chunks = calculate_number_of_chunks(len(keys), chunk_size)
 
     debug_log(context, f"Calculated number of chunks: {number_of_chunks}")
-    debug_log(context, f"Found {len(keys)} keys from inventory")
+    debug_log(context, f"Found {len(keys)} keys")
 
     # Process keys in chunks, serially
     for chunk_index, chunk_keys in enumerate(chunkify(keys, chunk_size)):

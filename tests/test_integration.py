@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch, MagicMock, call
 import json
 import tempfile
 import os
@@ -24,7 +24,7 @@ class TestIntegration(unittest.TestCase):
     @patch('dataset.dataset.save_chunk_to_s3') 
     @patch('dataset.dataset.parallel_map')
     @patch('dataset.dataset.retrieve_lookup')
-    @patch('dataset.dataset.list_keys_from_inventory')
+    @patch('dataset.dataset.discover_keys')
     @patch('dataset.dataset.get_event_config')
     @patch('dataset.dataset.initialize_spark_context')
     @patch('boto3.client')
@@ -81,7 +81,7 @@ class TestIntegration(unittest.TestCase):
     @patch('dataset.dataset.process_part_attempts')
     @patch('dataset.dataset.parallel_map')
     @patch('dataset.dataset.retrieve_lookup')
-    @patch('dataset.dataset.list_keys_from_inventory')
+    @patch('dataset.dataset.discover_keys')
     @patch('dataset.dataset.initialize_spark_context')
     @patch('boto3.client')
     def test_end_to_end_datashop_generation(self, mock_boto, mock_init_spark, mock_list_keys,
@@ -96,8 +96,9 @@ class TestIntegration(unittest.TestCase):
         mock_sc.stop = Mock()
         mock_init_spark.return_value = (mock_sc, mock_spark)
         
-        mock_list_keys.return_value = [
-            'section/1001/attempt_evaluated/2024/file1.jsonl'
+        mock_list_keys.side_effect = [
+            ['section/1001/attempt_evaluated/2024/file1.jsonl'],
+            [],
         ]
         
         mock_retrieve_lookup.return_value = self.sample_lookup
@@ -121,12 +122,13 @@ class TestIntegration(unittest.TestCase):
         result = generate_datashop(self.sample_context)
         
         # Verify datashop-specific workflow
-        mock_list_keys.assert_called_with(
-            self.sample_context["section_ids"], 
-            "attempt_evaluated",
-            self.sample_context["bucket_name"],
-            self.sample_context["inventory_bucket_name"]
-        )
+        sections = self.sample_context["section_ids"]
+        source = self.sample_context["bucket_name"]
+        inventory = self.sample_context["inventory_bucket_name"]
+        self.assertEqual(mock_list_keys.call_args_list, [
+            call(sections, "attempt_evaluated", source, inventory),
+            call(sections, "tutor_message", source, inventory),
+        ])
         
         # Verify grouping/sorting occurred by checking process_part_attempts calls
         self.assertTrue(mock_process_attempts.called)
@@ -290,7 +292,7 @@ class TestIntegration(unittest.TestCase):
         self.assertEqual(processed['hierarchy']['4']['ancestors'], [1, 2])
         self.assertEqual(processed['hierarchy']['5']['ancestors'], [1, 3])
 
-    @patch('dataset.dataset.list_keys_from_inventory')
+    @patch('dataset.dataset.discover_keys')
     @patch('dataset.dataset.initialize_spark_context')
     @patch('boto3.client')
     def test_error_recovery_in_chunked_processing(self, mock_boto, mock_init_spark, mock_list_keys):

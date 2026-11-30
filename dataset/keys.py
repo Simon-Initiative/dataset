@@ -4,6 +4,8 @@ import io
 import datetime
 import re
 import json
+import os
+import time
 
 # This lists matching keys, driven from an S3 inventory bucket. The data in this bucket
 # is generated once a day by AWS and contains a list of all keys in the source bucket, stored
@@ -87,39 +89,48 @@ def fetch_parquet(section_ids, action, s3_client, bucket_name, key):
 
     return key_values
 
-# This function lists all keys in a bucket that match the specified section ID and action
-# It uses the S3 client to list all objects in the bucket, and filters them based on the
-# section ID and action. This is not as efficient as using the inventory, but can be used
-# when the inventory is not available - or when consistency is of higher concern.
-def list_keys(bucket_name, section_id, action):
-    
-    # Create a session using the specified profile
-    
-    s3_client = boto3.client('s3')
-    
-    files = []
-    
-    prefix = f"section/{section_id}/{action}/"
+def discover_keys(section_ids, action, source_bucket, inventory_bucket):
+    """Return event keys using the configured discovery mode."""
+    mode = os.environ.get("DATASET_KEY_DISCOVERY", "inventory")
+    if mode == "inventory":
+        return list_keys_from_inventory(section_ids, action, source_bucket, inventory_bucket)
+    if mode != "direct":
+        raise ValueError("DATASET_KEY_DISCOVERY must be inventory or direct")
 
-    # Pagination handling
-    continuation_token = None
+    files = []
+    for section_id in section_ids:
+        files.extend(list_keys(source_bucket, section_id, action))
+    return files
+
+
+def list_keys(bucket_name, section_id, action):
+    """List one section and category in S3 page order."""
+    started_at = time.monotonic()
+    s3_client = boto3.client('s3')
+    request = {"Bucket": bucket_name, "Prefix": f"section/{section_id}/{action}/"}
+    files = []
+    selected_bytes = 0
+    pages = 0
 
     while True:
-        # List objects with pagination
-        if continuation_token:
-            response = s3_client.list_objects_v2(Bucket=bucket_name, Prefix=prefix, ContinuationToken=continuation_token)
-        else:
-            response = s3_client.list_objects_v2(Bucket=bucket_name, Prefix=prefix)
-        
-        # Check if the response contains 'Contents'
-        if 'Contents' in response:
-            # Append the keys to the list
-            files.extend([obj['Key'] for obj in response['Contents']])
+        response = s3_client.list_objects_v2(**request)
+        pages += 1
+        for obj in response.get("Contents", []):
+            files.append(obj["Key"])
+            selected_bytes += obj["Size"]
 
-        # Check if there is a continuation token
-        if response.get('IsTruncated'):
-            continuation_token = response.get('NextContinuationToken')
-        else:
+        if not response.get("IsTruncated"):
             break
-            
+
+        next_token = response.get("NextContinuationToken")
+        if not next_token or next_token == request.get("ContinuationToken"):
+            raise RuntimeError("S3 listing returned an invalid continuation token")
+        request["ContinuationToken"] = next_token
+
+    elapsed_seconds = time.monotonic() - started_at
+    print(
+        f"Direct discovery category={action} pages={pages} "
+        f"selected_count={len(files)} selected_bytes={selected_bytes} "
+        f"elapsed_seconds={elapsed_seconds:.3f}"
+    )
     return files

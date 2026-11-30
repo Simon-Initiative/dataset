@@ -113,6 +113,20 @@ named the same as the job id sepecified in the next step.
 For the above to work, the context file must be named `1922.json` and be present in the `contexts` folder. 
 
 
+### Event key discovery
+
+CSV and Datashop jobs discover event keys through AWS S3 inventory when
+`DATASET_KEY_DISCOVERY` is unset or set to `inventory`.
+Set `DATASET_KEY_DISCOVERY=direct` in the Spark driver environment to list the
+configured source bucket by section and event category. Datashop lists both
+`attempt_evaluated` and `tutor_message`. Other values, including an empty string, cause
+the job to fail.
+
+Each successful direct listing reports its category, page count, selected
+object count and bytes, and elapsed time. Direct S3 listing failures and
+context read failures fail the job. Existing per-object, record and chunk
+processing errors can still cause data to be skipped.
+
 ## Updating the Custom Docker Image
 
 The dependencies needed by code executed by worker and executor nodes in PySpark are supplied via a custom EMR Docker image.  Periodically,
