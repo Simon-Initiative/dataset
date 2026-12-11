@@ -113,6 +113,30 @@ named the same as the job id sepecified in the next step.
 For the above to work, the context file must be named `1922.json` and be present in the `contexts` folder. 
 
 
+### Result manifest URLs
+
+Set `DATASET_MANIFEST_ENDPOINT` in the Spark driver environment to an
+HTTP(S) base URL such as `http://minio.internal:9000`. Both manifests append
+the results bucket and chunk key to that URL. The setting affects links in
+the manifests. S3 client configuration controls where the export is written.
+When the setting is unset or empty, chunk URLs retain the AWS format
+`https://<results-bucket>.s3.us-east-1.amazonaws.com/<job-id>/chunk_0.csv`.
+Private buckets require authorized access to the referenced objects.
+
+### Event key discovery
+
+CSV and Datashop jobs discover event keys through AWS S3 inventory when
+`DATASET_KEY_DISCOVERY` is unset or set to `inventory`.
+Set `DATASET_KEY_DISCOVERY=direct` in the Spark driver environment to list the
+configured source bucket by section and event category. Datashop lists both
+`attempt_evaluated` and `tutor_message`. Other values, including an empty string, cause
+the job to fail.
+
+Each successful direct listing reports its category, page count, selected
+object count and bytes, and elapsed time. Direct S3 listing failures and
+context read failures fail the job. Existing per-object, record and chunk
+processing errors can still cause data to be skipped.
+
 ## Updating the Custom Docker Image
 
 The dependencies needed by code executed by worker and executor nodes in PySpark are supplied via a custom EMR Docker image.  Periodically,

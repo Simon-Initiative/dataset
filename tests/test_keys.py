@@ -1,10 +1,10 @@
 import unittest
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch, MagicMock, call
 import pandas as pd
 import io
 import json
 from datetime import datetime, timedelta
-from dataset.keys import list_keys_from_inventory, get_most_recent_manifest, fetch_parquet, list_keys
+from dataset.keys import list_keys_from_inventory, get_most_recent_manifest, fetch_parquet, list_keys, discover_keys
 from tests.test_data import SAMPLE_INVENTORY_MANIFEST, create_mock_s3_client
 
 class TestKeys(unittest.TestCase):
@@ -197,8 +197,8 @@ class TestKeys(unittest.TestCase):
         # Mock S3 response without pagination
         mock_response = {
             'Contents': [
-                {'Key': 'section/1001/attempt_evaluated/file1.jsonl'},
-                {'Key': 'section/1001/attempt_evaluated/file2.jsonl'}
+                {'Key': 'section/1001/attempt_evaluated/file1.jsonl', 'Size': 10},
+                {'Key': 'section/1001/attempt_evaluated/file2.jsonl', 'Size': 10}
             ],
             'IsTruncated': False
         }
@@ -228,15 +228,15 @@ class TestKeys(unittest.TestCase):
         responses = [
             {
                 'Contents': [
-                    {'Key': 'section/1001/attempt_evaluated/file1.jsonl'},
-                    {'Key': 'section/1001/attempt_evaluated/file2.jsonl'}
+                    {'Key': 'section/1001/attempt_evaluated/file1.jsonl', 'Size': 10},
+                    {'Key': 'section/1001/attempt_evaluated/file2.jsonl', 'Size': 10}
                 ],
                 'IsTruncated': True,
                 'NextContinuationToken': 'token123'
             },
             {
                 'Contents': [
-                    {'Key': 'section/1001/attempt_evaluated/file3.jsonl'}
+                    {'Key': 'section/1001/attempt_evaluated/file3.jsonl', 'Size': 10}
                 ],
                 'IsTruncated': False
             }
@@ -271,6 +271,74 @@ class TestKeys(unittest.TestCase):
         
         # Should return empty list
         self.assertEqual(result, [])
+
+    @patch("dataset.keys.list_keys_from_inventory", return_value=["inventory-key"])
+    def test_discover_keys_defaults_to_inventory(self, inventory):
+        args = (self.section_ids, self.action, self.bucket_name, self.inventory_bucket_name)
+        for env in ({}, {"DATASET_KEY_DISCOVERY": "inventory"}):
+            with self.subTest(env=env), patch.dict("os.environ", env, clear=True):
+                self.assertEqual(discover_keys(*args), ["inventory-key"])
+        self.assertEqual(inventory.call_args_list, [call(*args), call(*args)])
+
+    @patch("boto3.client")
+    def test_discover_keys_rejects_invalid_modes(self, client):
+        for mode in ("", "DIRECT", "other"):
+            with self.subTest(mode=mode), patch.dict("os.environ", {"DATASET_KEY_DISCOVERY": mode}):
+                with self.assertRaisesRegex(ValueError, "DATASET_KEY_DISCOVERY"):
+                    discover_keys(self.section_ids, self.action, self.bucket_name, self.inventory_bucket_name)
+        client.assert_not_called()
+
+    @patch.dict("os.environ", {"DATASET_KEY_DISCOVERY": "direct"})
+    @patch("boto3.client")
+    def test_discover_keys_preserves_section_and_page_order(self, client):
+        first_prefix = "section/1002/video/"
+        second_prefix = "section/1001/video/"
+        first_page = [{"Key": f"{first_prefix}{i:04d}.jsonl", "Size": 3} for i in range(1000)]
+        last_first = {"Key": first_prefix + "1000.jsonl", "Size": 5}
+        last_second = {"Key": second_prefix + "0000.jsonl", "Size": 8}
+        list_objects = client.return_value.list_objects_v2
+        list_objects.side_effect = [
+            {"Contents": first_page, "IsTruncated": True, "NextContinuationToken": "private-token"},
+            {"Contents": [last_first], "IsTruncated": False},
+            {"Contents": [last_second], "IsTruncated": False},
+        ]
+
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            result = discover_keys([1002, 1001], "video", self.bucket_name, self.inventory_bucket_name)
+
+        self.assertEqual(result, [obj["Key"] for obj in [*first_page, last_first, last_second]])
+        self.assertEqual(list_objects.call_args_list, [
+            call(Bucket=self.bucket_name, Prefix=first_prefix),
+            call(Bucket=self.bucket_name, Prefix=first_prefix, ContinuationToken="private-token"),
+            call(Bucket=self.bucket_name, Prefix=second_prefix),
+        ])
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"^Direct discovery category=video pages=2 selected_count=1001 selected_bytes=3005 elapsed_seconds=\d+\.\d{3}$")
+        self.assertRegex(lines[1], r"^Direct discovery category=video pages=1 selected_count=1 selected_bytes=8 elapsed_seconds=\d+\.\d{3}$")
+
+    @patch.dict("os.environ", {"DATASET_KEY_DISCOVERY": "direct"})
+    @patch("boto3.client")
+    def test_discover_keys_propagates_failed_page(self, client):
+        failure = PermissionError("private diagnostic")
+        client.return_value.list_objects_v2.side_effect = [
+            {"Contents": [{"Key": "first", "Size": 1}], "IsTruncated": True, "NextContinuationToken": "token"},
+            failure,
+        ]
+        with patch("sys.stdout", new_callable=io.StringIO) as output, self.assertRaises(PermissionError) as raised:
+            discover_keys(self.section_ids, self.action, self.bucket_name, self.inventory_bucket_name)
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(client.return_value.list_objects_v2.call_count, 2)
+
+    @patch("boto3.client")
+    def test_list_keys_rejects_truncated_page_without_token(self, client):
+        client.return_value.list_objects_v2.return_value = {"IsTruncated": True}
+        with self.assertRaisesRegex(RuntimeError, "invalid continuation token"):
+            list_keys(self.bucket_name, 1001, self.action)
+        client.return_value.list_objects_v2.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

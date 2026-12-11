@@ -24,7 +24,7 @@ class TestDataset(unittest.TestCase):
     @patch('dataset.dataset.save_chunk_to_s3')
     @patch('dataset.dataset.parallel_map')
     @patch('dataset.dataset.retrieve_lookup')
-    @patch('dataset.dataset.list_keys_from_inventory')
+    @patch('dataset.dataset.discover_keys')
     @patch('dataset.dataset.get_event_config')
     @patch('dataset.dataset.initialize_spark_context')
     @patch('boto3.client')
@@ -58,7 +58,10 @@ class TestDataset(unittest.TestCase):
         # Verify initialization
         mock_init_spark.assert_called_once_with("generate_dataset")
         mock_get_config.assert_called_once_with("attempt_evaluated")
-        mock_list_keys.assert_called_once()
+        mock_list_keys.assert_called_once_with(
+            [1001], "attempt_evaluated",
+            self.sample_context["bucket_name"], self.sample_context["inventory_bucket_name"],
+        )
         mock_retrieve_lookup.assert_called_once()
         
         # Verify processing
@@ -77,7 +80,7 @@ class TestDataset(unittest.TestCase):
     @patch('dataset.dataset.process_part_attempts')
     @patch('dataset.dataset.parallel_map')
     @patch('dataset.dataset.retrieve_lookup')
-    @patch('dataset.dataset.list_keys_from_inventory')
+    @patch('dataset.dataset.discover_keys')
     @patch('dataset.dataset.initialize_spark_context')
     @patch('boto3.client')
     def test_generate_datashop_success(self, mock_boto, mock_init_spark, mock_list_keys,
@@ -91,7 +94,7 @@ class TestDataset(unittest.TestCase):
         mock_sc.stop = Mock()
         mock_init_spark.return_value = (mock_sc, mock_spark)
         
-        mock_list_keys.return_value = ['key1', 'key2']
+        mock_list_keys.side_effect = [['key1', 'key2'], []]
         mock_retrieve_lookup.return_value = SAMPLE_LOOKUP_DATA
         
         # Mock part attempts with different users/sessions for grouping
@@ -106,12 +109,13 @@ class TestDataset(unittest.TestCase):
         result = generate_datashop(self.sample_context)
         
         # Verify datashop-specific processing
-        mock_list_keys.assert_called_with(
-            self.sample_context["section_ids"], 
-            "attempt_evaluated",
-            self.sample_context["bucket_name"],
-            self.sample_context["inventory_bucket_name"]
-        )
+        sections = self.sample_context["section_ids"]
+        source = self.sample_context["bucket_name"]
+        inventory = self.sample_context["inventory_bucket_name"]
+        self.assertEqual(mock_list_keys.call_args_list, [
+            call(sections, "attempt_evaluated", source, inventory),
+            call(sections, "tutor_message", source, inventory),
+        ])
         
         # Verify grouping and sorting occurred
         mock_process_attempts.assert_called()
@@ -282,7 +286,7 @@ class TestDataset(unittest.TestCase):
     @patch('dataset.dataset.save_chunk_to_s3')
     @patch('dataset.dataset.parallel_map')
     @patch('dataset.dataset.retrieve_lookup')
-    @patch('dataset.dataset.list_keys_from_inventory')
+    @patch('dataset.dataset.discover_keys')
     @patch('dataset.dataset.get_event_config')
     @patch('dataset.dataset.initialize_spark_context')
     @patch('boto3.client')
@@ -323,7 +327,7 @@ class TestDataset(unittest.TestCase):
     @patch('dataset.dataset.save_chunk_to_s3')
     @patch('dataset.dataset.parallel_map')
     @patch('dataset.dataset.retrieve_lookup')
-    @patch('dataset.dataset.list_keys_from_inventory')
+    @patch('dataset.dataset.discover_keys')
     @patch('dataset.dataset.get_event_config')
     @patch('dataset.dataset.initialize_spark_context')
     @patch('boto3.client')
@@ -361,7 +365,7 @@ class TestDataset(unittest.TestCase):
         
         with patch('dataset.dataset.initialize_spark_context') as mock_init_spark, \
              patch('dataset.dataset.get_event_config') as mock_get_config, \
-             patch('dataset.dataset.list_keys_from_inventory') as mock_list_keys, \
+             patch('dataset.dataset.discover_keys') as mock_list_keys, \
              patch('dataset.dataset.retrieve_lookup') as mock_retrieve_lookup, \
              patch('dataset.dataset.parallel_map') as mock_parallel_map, \
              patch('dataset.dataset.build_manifests') as mock_build_manifests, \
@@ -391,6 +395,30 @@ class TestDataset(unittest.TestCase):
                 mock_print.assert_any_call(
                     unittest.mock.ANY  # The error message containing "Processing error"
                 )
+
+    @patch.dict("os.environ", {"DATASET_KEY_DISCOVERY": "direct"})
+    @patch("dataset.dataset.initialize_spark_context")
+    @patch("boto3.client")
+    def test_export_context_read_errors_propagate(self, client, initialize):
+        initialize.return_value = (Mock(), Mock())
+        s3 = client.return_value
+        s3.list_objects_v2.return_value = {"IsTruncated": False}
+        failure = PermissionError("context denied")
+        s3.get_object.side_effect = failure
+
+        for generate in (
+            lambda: generate_dataset([1001], "attempt_evaluated", self.sample_context),
+            lambda: generate_datashop(self.sample_context),
+        ):
+            with self.subTest(generate=generate), self.assertRaises(PermissionError) as raised:
+                generate()
+            self.assertIs(raised.exception, failure)
+
+        self.assertEqual(s3.get_object.call_args_list, [
+            call(Bucket=self.sample_context["results_bucket_name"], Key=f'contexts/{self.sample_context["job_id"]}.json'),
+        ] * 2)
+        s3.put_object.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

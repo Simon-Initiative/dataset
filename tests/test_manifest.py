@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch, call
 import json
+import os
 from dataset.manifest import build_json_manifest, build_html_manifest
 from tests.test_data import SAMPLE_CONTEXT
 
@@ -9,8 +10,50 @@ class TestManifest(unittest.TestCase):
     def setUp(self):
         self.sample_context = SAMPLE_CONTEXT.copy()
         self.mock_s3_client = Mock()
+        endpoints = patch.dict(os.environ, {"DATASET_MANIFEST_ENDPOINT": ""})
+        endpoints.start()
+        self.addCleanup(endpoints.stop)
         self.num_chunks = 5
         self.extension = "csv"
+
+    def test_manifests_use_configured_minio_endpoint(self):
+        os.environ["DATASET_MANIFEST_ENDPOINT"] = "http://minio.internal:9000/"
+        self.sample_context["job_id"] = "job with spaces"
+        bucket = self.sample_context["results_bucket_name"]
+
+        for extension in ("csv", "xml"):
+            with self.subTest(extension=extension):
+                expected = f"http://minio.internal:9000/{bucket}/job%20with%20spaces/chunk_0.{extension}"
+                build_json_manifest(self.mock_s3_client, self.sample_context, 1, extension)
+                content = json.loads(self.mock_s3_client.put_object.call_args.kwargs["Body"])
+                self.assertEqual(content["chunks"], [expected])
+
+                build_html_manifest(self.mock_s3_client, self.sample_context, 1, extension)
+                content = self.mock_s3_client.put_object.call_args.kwargs["Body"]
+                self.assertIn(f'href="{expected}"', content)
+
+    def test_unset_manifest_endpoint_keeps_aws_urls(self):
+        os.environ.pop("DATASET_MANIFEST_ENDPOINT")
+        self.mock_s3_client.meta.endpoint_url = "http://minio.internal:9000"
+        bucket = self.sample_context["results_bucket_name"]
+        job_id = self.sample_context["job_id"]
+        build_json_manifest(self.mock_s3_client, self.sample_context, 1, self.extension)
+        content = json.loads(self.mock_s3_client.put_object.call_args.kwargs["Body"])
+        self.assertEqual(content["chunks"], [f"https://{bucket}.s3.us-east-1.amazonaws.com/{job_id}/chunk_0.csv"])
+
+    def test_manifests_reject_invalid_endpoints(self):
+        for endpoint in (
+            "https://user:password@minio.internal/", "https://minio.internal/?token=value",
+            "https://minio.internal:bad/", "https://minio.internal:0/",
+            "https://min io.internal/", "https://minio.internal/\\results",
+        ):
+            for writer in (build_json_manifest, build_html_manifest):
+                with self.subTest(endpoint=endpoint, writer=writer.__name__):
+                    os.environ["DATASET_MANIFEST_ENDPOINT"] = endpoint
+                    with self.assertRaises(ValueError):
+                        writer(self.mock_s3_client, self.sample_context, 1, self.extension)
+
+        self.mock_s3_client.put_object.assert_not_called()
 
     def test_build_json_manifest_structure(self):
         result = build_json_manifest(
